@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>程序城市 3D Proc City</title>
+<style>
+:root{--bg:#101827;--card:#1a2740;--ink:#f2f5ff;--muted:#a9b6d3;--accent:#ffb84d;--accent2:#5cc8ff;--line:#2e4066}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:linear-gradient(180deg,#0c1424,#1b2c4d);color:var(--ink)}
+header{padding:20px 16px 8px;max-width:1100px;margin:auto}h1{margin:0;font-size:clamp(26px,6vw,42px)}header p{color:var(--muted);line-height:1.6}
+main{max-width:1100px;margin:auto;padding:12px 16px 28px;display:grid;gap:14px}
+@media(min-width:860px){main{grid-template-columns:320px 1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;box-shadow:0 10px 30px rgba(0,0,0,.3)}
+label{display:block;font-size:14px;margin:12px 0 4px;color:var(--muted)}label b{color:var(--ink);float:right}
+input[type=range]{width:100%;accent-color:var(--accent)}input[type=number]{width:100%;padding:10px;border-radius:10px;border:1px solid var(--line);background:#0e1830;color:var(--ink);font-size:16px}
+.btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}button{border:0;border-radius:999px;padding:10px 14px;font-size:15px;cursor:pointer;background:#2a3d63;color:var(--ink)}button.primary{background:var(--accent);color:#3a2400;font-weight:700}button[aria-pressed=true]{outline:2px solid var(--accent2)}
+canvas{width:100%;height:auto;display:block;border-radius:12px;background:#87bfe8}
+.stats{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:12px}.stat{background:#0e1830;border-radius:12px;padding:10px}.stat span{display:block;color:var(--muted);font-size:12px}.stat strong{font-size:20px}
+footer{max-width:1100px;margin:auto;padding:0 16px 28px;color:var(--muted);font-size:13px;line-height:1.6}
+</style>
+</head>
+<body>
+<header><h1>🌆 程序城市 3D</h1><p>以種子程序生成等角視角城市：大樓、公園、河流與流動車流。拖動時間滑桿，從清晨走到深夜，看窗戶一盞盞亮起。</p></header>
+<main>
+<section class="card" aria-label="參數">
+<label for="seed">種子 Seed</label><input id="seed" type="number" value="7" step="1">
+<label>建築密度 <b id="densityVal"></b></label><input id="density" type="range" min="0" max="1" step="0.05" value="0.75">
+<label>最高樓層 <b id="heightVal"></b></label><input id="maxHeight" type="range" min="2" max="24" step="1" value="14">
+<label>時間（時） <b id="timeVal"></b></label><input id="time" type="range" min="0" max="24" step="0.25" value="10">
+<div class="btns">
+<button id="gen" class="primary">🏙️ 重新生成</button><button id="random">🎲 隨機種子</button>
+<button id="trafficBtn" aria-pressed="true">🚗 車流：開</button><button id="exportPng">⬇️ 匯出 PNG</button>
+</div>
+<div class="stats">
+<div class="stat"><span>建築數</span><strong id="bCount">–</strong></div>
+<div class="stat"><span>公園格</span><strong id="pCount">–</strong></div>
+<div class="stat"><span>車輛數</span><strong id="carCount">–</strong></div>
+<div class="stat"><span>亮窗比例</span><strong id="litPct">–</strong></div>
+</div>
+<p id="phase" style="color:var(--muted)"></p>
+</section>
+<section class="card"><canvas id="cv" width="840" height="680" aria-label="城市畫布"></canvas></section>
+</main>
+<footer>免責聲明：本網站為程序生成之虛構城市，僅供教育與娛樂用途，並非任何真實城市模型，不應用於都市規劃或導航。</footer>
+<script>
+"use strict";
+const GRID=16;
+const PALETTE=["#d9e2ec","#bcccdc","#f0c297","#e8a2a2","#a8c3a0","#9fb8dd","#d6c7e8","#f2e3b3","#8fa6b8","#c97b63"];
+const CAR_COLORS=["#ff5252","#ffd740","#40c4ff","#69f0ae","#ffffff","#ff8a65"];
+function clamp(v,a,b){return Math.max(a,Math.min(b,v));}
+function mulberry32(seed){let a=(seed>>>0)||1;return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function isRoad(x,y){return x%4===3||y%4===3;}
+function isRiver(x,y){return x===0;} /* river along west edge */
+const state={params:{seed:7,density:0.75,maxHeight:14,time:10},buildings:[],parks:[],cars:[],trafficOn:true,timer:null,lastTs:0};
+/* Day/night model: darkness 0 (noon) .. 1 (midnight), smooth around dawn/dusk. */
+function darknessAt(hour){
+ hour=((hour%24)+24)%24;
+ const sun=Math.sin((hour-6)/12*Math.PI); /* >0 daytime */
+ return clamp(0.5-sun*0.9,0,1);
+}
+function isNight(hour){return darknessAt(hour)>0.55;}
+function litRatioAt(hour){return clamp(0.04+darknessAt(hour)*0.78,0,0.85);}
+/* A window is lit when its deterministic threshold falls below the lit ratio. */
+function windowLit(threshold,hour){return threshold<litRatioAt(hour);}
+function generate(params){
+ if(params)Object.assign(state.params,params);
+ const p=state.params,rng=mulberry32(p.seed|0);
+ const buildings=[],parks=[];
+ for(let y=0;y<GRID;y++)for(let x=0;x<GRID;x++){
+   if(isRoad(x,y)||isRiver(x,y))continue;
+   const roll=rng();
+   const centre=1-Math.min(1,Math.hypot(x-GRID/2+0.5,y-GRID/2+0.5)/(GRID/1.6));
+   if(roll<p.density){
+     const floors=Math.max(1,Math.round(1+Math.pow(rng(),1.6)*(p.maxHeight-1)*(0.35+0.85*centre)));
+     const windows=[];
+     const cols=3,rows=Math.min(floors,10);
+     for(let i=0;i<cols*rows*2;i++)windows.push(rng());
+     buildings.push({x,y,floors,height:floors,color:PALETTE[Math.floor(rng()*PALETTE.length)],windows,roof:rng()});
+   }else if(roll<p.density+(1-p.density)*0.55){
+     parks.push({x,y,trees:2+Math.floor(rng()*4),seed:rng()});
+   }
+ }
+ /* traffic: cars travel along road rows/columns */
+ const cars=[],roadLines=[];
+ for(let i=3;i<GRID;i+=4)roadLines.push(i);
+ const nCars=26;
+ for(let i=0;i<nCars;i++){
+   const horizontal=rng()<0.5,line=roadLines[Math.floor(rng()*roadLines.length)];
+   cars.push({horizontal,line,pos:rng()*GRID,speed:(0.7+rng()*1.4)*(rng()<0.5?1:-1),color:CAR_COLORS[Math.floor(rng()*CAR_COLORS.length)],lane:rng()<0.5?-0.18:0.18});
+ }
+ state.buildings=buildings;state.parks=parks;state.cars=cars;
+ render();updateStats();
+ return {buildings,parks,cars};
+}
+function updateTraffic(dt){
+ dt=(dt==null?0.1:dt);
+ for(const c of state.cars){
+   c.pos+=c.speed*dt;
+   if(c.pos>GRID+0.5)c.pos=-0.5;else if(c.pos<-0.5)c.pos=GRID+0.5;
+ }
+ return state.cars;
+}
+function carXY(c){return c.horizontal?{x:c.pos,y:c.line+0.5+c.lane}:{x:c.line+0.5+c.lane,y:c.pos};}
+function litWindowCount(hour){
+ hour=(hour==null?state.params.time:hour);let lit=0,total=0;
+ for(const b of state.buildings)for(const t of b.windows){total++;if(windowLit(t,hour))lit++;}
+ return {lit,total,ratio:total?lit/total:0};
+}
+function shade(hex,f){
+ const n=parseInt(hex.slice(1),16);let r=(n>>16)&255,g=(n>>8)&255,b=n&255;
+ r=clamp(Math.round(r*f),0,255);g=clamp(Math.round(g*f),0,255);b=clamp(Math.round(b*f),0,255);
+ return "rgb("+r+","+g+","+b+")";
+}
+function mix(hexA,hexB,t){
+ const a=parseInt(hexA.slice(1),16),b=parseInt(hexB.slice(1),16);
+ const r=Math.round(((a>>16)&255)*(1-t)+((b>>16)&255)*t),g=Math.round(((a>>8)&255)*(1-t)+((b>>8)&255)*t),bl=Math.round((a&255)*(1-t)+(b&255)*t);
+ return "rgb("+r+","+g+","+bl+")";
+}
+function getCtx(cv){try{return cv&&cv.getContext?cv.getContext("2d"):null;}catch(e){return null;}}
+function poly(ctx,pts,fill){if(!ctx.beginPath||!ctx.moveTo)return;ctx.fillStyle=fill;ctx.beginPath();ctx.moveTo(pts[0][0],pts[0][1]);for(let i=1;i<pts.length;i++)ctx.lineTo(pts[i][0],pts[i][1]);ctx.closePath&&ctx.closePath();ctx.fill&&ctx.fill();}
+function render(){
+ const cv=document.getElementById("cv"),ctx=getCtx(cv);if(!ctx)return false;
+ const W=cv.width,H=cv.height,hour=state.params.time,dark=darknessAt(hour);
+ ctx.fillStyle=mix("#8ec9ee","#0a1226",dark);if(ctx.fillRect)ctx.fillRect(0,0,W,H);
+ /* sun / moon */
+ if(ctx.beginPath&&ctx.arc){ctx.fillStyle=dark>0.55?"#f5f0d8":"#ffd94d";ctx.beginPath();
+   const ang=(hour-6)/12*Math.PI;ctx.arc(W*0.5+Math.cos(ang)*W*0.36,H*0.42-Math.abs(Math.sin(ang))*H*0.3,22,0,7);ctx.fill&&ctx.fill();}
+ const tileW=W/(GRID*1.18),tileH=tileW/2,ox=W/2,oy=90;
+ const proj=(x,y,z)=>[ox+(x-y)*(tileW/2),oy+(x+y)*(tileH/2)-(z||0)];
+ const groundShade=1-dark*0.55;
+ /* ground tiles back-to-front */
+ for(let s=0;s<=2*(GRID-1);s++)for(let x=0;x<GRID;x++){const y=s-x;if(y<0||y>=GRID)continue;
+   let col;
+   if(isRiver(x,y))col=mix("#2e8fd6","#123a66",dark);
+   else if(isRoad(x,y))col=shade("#4a4f57",groundShade);
+   else col=shade("#7fae6d",groundShade);
+   poly(ctx,[proj(x,y),proj(x+1,y),proj(x+1,y+1),proj(x,y+1)],col);
+ }
+ const parkSet={};state.parks.forEach(p=>parkSet[p.x+","+p.y]=p);
+ /* objects sorted by x+y */
+ const objs=[];
+ state.parks.forEach(p=>objs.push({k:p.x+p.y,type:"park",p}));
+ state.buildings.forEach(b=>objs.push({k:b.x+b.y,type:"b",b}));
+ objs.sort((a,b)=>a.k-b.k);
+ for(const o of objs){
+   if(o.type==="park"){
+     const p=o.p;poly(ctx,[proj(p.x+0.06,p.y+0.06),proj(p.x+0.94,p.y+0.06),proj(p.x+0.94,p.y+0.94),proj(p.x+0.06,p.y+0.94)],shade("#4e9a4e",groundShade));
+     const rng=mulberry32(Math.floor(p.seed*1e9));
+     for(let i=0;i<p.trees;i++){const tx=p.x+0.2+rng()*0.6,ty=p.y+0.2+rng()*0.6,[sx,sy]=proj(tx,ty);
+       ctx.fillStyle=shade("#2e6b34",groundShade);
+       if(ctx.beginPath&&ctx.arc){ctx.beginPath();ctx.arc(sx,sy-9,7,0,7);ctx.fill&&ctx.fill();}
+       ctx.fillStyle="#6b4a2b";if(ctx.fillRect)ctx.fillRect(sx-1.5,sy-4,3,5);}
+   }else{
+     const b=o.b,m=0.14,hgt=b.floors*tileH*0.62;
+     const A=proj(b.x+m,b.y+m,hgt),B=proj(b.x+1-m,b.y+m,hgt),C=proj(b.x+1-m,b.y+1-m,hgt),D=proj(b.x+m,b.y+1-m,hgt);
+     const B0=proj(b.x+1-m,b.y+m),C0=proj(b.x+1-m,b.y+1-m),D0=proj(b.x+m,b.y+1-m);
+     const dim=1-dark*0.45;
+     poly(ctx,[D,C,C0,D0],shade(b.color,0.72*dim));       /* left/front face */
+     poly(ctx,[B,C,C0,B0],shade(b.color,0.52*dim));       /* right face */
+     poly(ctx,[A,B,C,D],shade(b.color,1.05*dim));         /* roof */
+     /* windows on the two visible faces */
+     const rows=Math.min(b.floors,10),cols=3;
+     for(let f=0;f<2;f++)for(let r=0;r<rows;r++)for(let c=0;c<cols;c++){
+       const t=b.windows[(f*rows+r)*cols+c];if(t==null)continue;
+       const lit=windowLit(t,hour);
+       if(!lit&&dark>0.4)continue;
+       ctx.fillStyle=lit?"#ffd76a":shade("#cfe4f2",dim);
+       const u=(c+0.5)/cols,v=1-(r+0.5)/Math.max(rows,1);
+       let top,bot;
+       if(f===0){top=[D[0]+(C[0]-D[0])*u,D[1]+(C[1]-D[1])*u];bot=[D0[0]+(C0[0]-D0[0])*u,D0[1]+(C0[1]-D0[1])*u];}
+       else{top=[C[0]+(B[0]-C[0])*u,C[1]+(B[1]-C[1])*u];bot=[C0[0]+(B0[0]-C0[0])*u,C0[1]+(B0[1]-C0[1])*u];}
+       const wx=top[0]+(bot[0]-top[0])*v,wy=top[1]+(bot[1]-top[1])*v;
+       if(ctx.fillRect)ctx.fillRect(wx-2,wy-2.5,4,5);
+     }
+   }
+ }
+ /* cars */
+ for(const c of state.cars){const {x,y}=carXY(c);const [sx,sy]=proj(x,y);
+   ctx.fillStyle=c.color;if(ctx.fillRect)ctx.fillRect(sx-5,sy-3,10,5);
+   if(dark>0.4){ctx.fillStyle="rgba(255,240,170,.9)";if(ctx.fillRect)ctx.fillRect(sx+(c.speed>0?5:-8),sy-2,3,3);}}
+ return true;
+}
+function phaseName(hour){if(hour<5)return"🌙 深夜";if(hour<7)return"🌅 清晨";if(hour<11)return"☀️ 上午";if(hour<14)return"🌞 中午";if(hour<17.5)return"🌤️ 下午";if(hour<19.5)return"🌇 黃昏";return"🌃 夜晚";}
+function updateStats(){
+ const set=(id,v)=>{const e=document.getElementById(id);if(e)e.textContent=v;};
+ const lw=litWindowCount();
+ set("bCount",state.buildings.length);set("pCount",state.parks.length);set("carCount",state.cars.length);
+ set("litPct",Math.round(lw.ratio*100)+"%");set("phase",phaseName(state.params.time)+"（"+state.params.time.toFixed(2).replace(/\.?0+$/,"")+" 時）");
+ return lw;
+}
+function setTime(hour){state.params.time=clamp(hour,0,24);render();updateStats();syncLabels();return state.params.time;}
+function exportPNG(){
+ render();try{const cv=document.getElementById("cv");if(!cv||!cv.toDataURL)return false;
+  const a=document.createElement("a");a.href=cv.toDataURL("image/png");a.download="proc-city.png";
+  document.body.appendChild(a);a.click();a.remove();return true;}catch(e){return false;}
+}
+function readUI(){const v=id=>document.getElementById(id).value;
+ return {seed:parseInt(v("seed"),10)||0,density:parseFloat(v("density")),maxHeight:parseInt(v("maxHeight"),10),time:parseFloat(v("time"))};}
+function syncLabels(){const p=readUI();const set=(id,t)=>{const e=document.getElementById(id);if(e)e.textContent=t;};
+ set("densityVal",Math.round(p.density*100)+"%");set("heightVal",p.maxHeight+" 層");set("timeVal",p.time.toFixed(2).replace(/\.?0+$/,"")+" 時");}
+function tick(ts){
+ if(!state.trafficOn)return;
+ const dt=state.lastTs?Math.min(0.05,(ts-state.lastTs)/1000):0.016;state.lastTs=ts;
+ updateTraffic(dt);render();
+ if(typeof requestAnimationFrame==="function")state.timer=requestAnimationFrame(tick);
+}
+function startTraffic(){state.trafficOn=true;state.lastTs=0;
+ if(typeof requestAnimationFrame==="function")state.timer=requestAnimationFrame(tick);
+ const b=document.getElementById("trafficBtn");if(b){b.setAttribute("aria-pressed","true");b.textContent="🚗 車流：開";}}
+function stopTraffic(){state.trafficOn=false;
+ if(state.timer&&typeof cancelAnimationFrame==="function")cancelAnimationFrame(state.timer);state.timer=null;
+ const b=document.getElementById("trafficBtn");if(b){b.setAttribute("aria-pressed","false");b.textContent="🚗 車流：關";}}
+function bind(){
+ const on=(id,ev,fn)=>{const e=document.getElementById(id);if(e)e.addEventListener(ev,fn);};
+ on("gen","click",()=>generate(readUI()));
+ on("random","click",()=>{document.getElementById("seed").value=Math.floor(Math.random()*999999);generate(readUI());});
+ on("exportPng","click",exportPNG);
+ on("trafficBtn","click",()=>state.trafficOn?stopTraffic():startTraffic());
+ on("time","input",e=>setTime(parseFloat(e.target.value)));
+ ["density","maxHeight"].forEach(id=>on(id,"input",syncLabels));
+}
+bind();syncLabels();generate();startTraffic();
+window.__app={GRID,PALETTE,state,generate,updateTraffic,carXY,isRoad,isRiver,darknessAt,isNight,litRatioAt,windowLit,
+ litWindowCount,setTime,render,exportPNG,phaseName,startTraffic,stopTraffic,mulberry32,clamp};
+</script>
+</body>
+</html>
